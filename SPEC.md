@@ -28,7 +28,7 @@ Safety Second is a simple, single-folder sync tool with:
 - Selective sync (per-prefix filtering)
 - Sharing (multi-user access to prefixes)
 - Rename detection (renames are treated as delete + create)
-- Multipart upload (files > 5 GB)
+- Multipart upload
 - Symlinks, named pipes, sockets, or other special files
 - Empty directory sync (S3 cannot represent empty directories)
 - File permissions or ownership preservation (execute bits, ACLs, etc.)
@@ -48,12 +48,12 @@ Safety Second is a simple, single-folder sync tool with:
 | Constraint | Limit | Rationale |
 |---|---|---|
 | Max files per sync root | ~10,000 | Full metadata listing every cycle via `ListObjectsV2`. Feasible at 10K; painful at 100K. |
-| Max single file size | 5 GB | S3 single-PUT limit. Multipart upload is a non-goal for v0.1. |
+| Max single file size | 1 GiB (enforced) | Conservative v0.1 safety limit. Larger files are skipped with a problem marker. |
 | Min single file size | 0 bytes | Empty files are valid. They have a hash and metadata like any other file. |
 | Max path length | ~1,000 bytes (UTF-8) | S3 key limit is 1,024 bytes. The `files/` prefix consumes some of that. |
 | Max filename component | 255 bytes | Common filesystem limit (macOS APFS, Linux ext4). |
 
-These limits are not enforced in code for v0.1 but define the design target. The sync engine is designed for personal use: a few thousand files across 2-3 machines.
+In v0.1, the 1 GiB file-size limit is enforced. Other limits are design targets and may produce degraded performance or per-file errors if exceeded. The sync engine is designed for personal use: a few thousand files across 2-3 machines.
 
 ## 5. Local Layout
 
@@ -86,6 +86,7 @@ Client-local configuration. Not synced.
   "region": "us-west-002",
   "clientId": "adams-macbook",
   "syncIntervalSeconds": 60,
+  "ntpServer": "pool.ntp.org",
   "tombstoneRetentionDays": 90,
   "exclude": [
     ".DS_Store",
@@ -103,6 +104,7 @@ Client-local configuration. Not synced.
 - `region`: S3 region.
 - `clientId`: Human-readable identifier for this client (e.g., `adams-macbook`, `linux-desktop`). Used in conflict filenames, metadata, and the S3 advisory lock. Must be unique across all clients sharing a prefix.
 - `syncIntervalSeconds`: Interval between sync cycles in daemon mode.
+- `ntpServer`: NTP server hostname for clock-skew checks. Default: `pool.ntp.org`. Home users should keep the default; advanced users may point this to a local NTP server.
 - `tombstoneRetentionDays`: How long tombstones are retained before `s2nd gc` may prune them. Default: `90`. See Section 13.
 - `exclude`: List of glob patterns for files and directories to ignore. See below.
 
@@ -131,10 +133,11 @@ Disposable per-file cache. Accelerates change detection by avoiding unnecessary 
 {
   "version": 1,
   "lastSync": "2026-02-18T06:12:01Z",
+  "gcEpoch": 12,
   "files": {
     "notes/todo.txt": {
       "localSize": 1234,
-      "localMtime": "2026-02-18T06:10:00Z",
+      "localMtimeNs": 1779423000000000000,
       "localHash": "sha256:abc123...",
       "remoteEtag": "\"d41d8cd98f00b204e9800998ecf8427e\""
     }
@@ -144,9 +147,15 @@ Disposable per-file cache. Accelerates change detection by avoiding unnecessary 
 
 **Per-file fields:**
 
-- `localSize`, `localMtime`: Filesystem fingerprint. If both match, the file is assumed unchanged and hashing is skipped.
+- `localSize`, `localMtimeNs`: Filesystem fingerprint. `localMtimeNs` is the raw nanosecond mtime from `stat`, stored as an integer. If both match, the file is assumed unchanged and hashing is skipped.
 - `localHash`: SHA-256 of local content at last sync.
 - `remoteEtag`: S3 ETag of the **metadata sidecar** (`meta/<path>.json`), not the content object in `files/`. This is used to detect remote changes: if the sidecar's ETag has changed, another client has updated the file's metadata, and the engine must fetch and examine the sidecar. This works because any change to a file's content results in a new sidecar being written with an updated hash, which changes the sidecar's ETag.
+
+**Top-level fields:**
+
+- `gcEpoch`: Last observed remote garbage-collection epoch (see Sections 6 and 13). If the remote epoch increases, this client must run `s2nd reset` before syncing.
+
+If `gcEpoch` is missing in local state (first run, older state format, or after `s2nd reset`), the next sync seeds it from remote `gc.json` and continues.
 
 **If deleted or corrupted:** Full rescan of local filesystem and remote metadata. Every file is hashed and compared. No data is lost. Previously-deleted files may reappear locally (see Section 13).
 
@@ -231,11 +240,13 @@ All S3 keys are prefixed with the configured `prefix` value. Examples below assu
 ```
 s2nd/
   lock.json                          # S3 advisory lock (see Section 10)
+  gc.json                            # Tombstone GC epoch fence (see Section 13)
   files/<canonical-path>             # File content
   meta/<canonical-path>.json         # Per-file metadata sidecar
 ```
 
 - `lock.json` is the S3 advisory lock. Only one client may hold it at a time.
+- `gc.json` stores a monotonic integer epoch incremented by `s2nd gc` whenever any tombstones are pruned.
 - `files/` contains raw file content, keyed by canonical (NFC-normalized, lowercase) path.
 - `meta/` contains JSON metadata sidecars, one per file. These are the authoritative record of synced state.
 
@@ -310,14 +321,14 @@ Each file has a JSON metadata sidecar at `meta/<canonical-path>.json`.
 
 Nothing in the sync protocol depends on wall-clock time for correctness. Timestamps in metadata (`clientTime`, `deletedAt`) and conflict filenames are informational only.
 
-However, a grossly wrong clock makes logs, conflict filenames, and tombstone expiry calculations unreliable. As a safety measure, s2nd performs NTP-based clock checks:
+However, a grossly wrong clock makes logs, conflict filenames, and tombstone expiry calculations unreliable. As a safety measure, s2nd performs NTP-based clock checks against `config.json.ntpServer`:
 
 - **`s2nd init`:** Performs an NTP check during setup. If skew exceeds 5 minutes, warns the user. Does not block initialization.
 - **`s2nd sync`:** Performs an NTP check. If skew exceeds 5 minutes **or the NTP server is unreachable**, exits with error code 2. Rationale: if the client has network access for S3, it has network access for NTP. A failed NTP check indicates a network configuration problem that should be investigated.
 - **`s2nd daemon`:** Performs an NTP check once at startup with the same rules as `s2nd sync`. If the check fails, the daemon refuses to start.
-- **`s2nd doctor`:** Queries a public NTP server (e.g., `pool.ntp.org`) via a single SNTP UDP packet. Reports the skew.
+- **`s2nd doctor`:** Queries the configured NTP server via a single SNTP UDP packet. Reports the skew.
 
-The NTP server is `pool.ntp.org`. The check has a 5-second timeout.
+The default NTP server is `pool.ntp.org`. The check has a 5-second timeout.
 
 ## 10. S3 Advisory Lock
 
@@ -328,6 +339,7 @@ To prevent concurrent sync cycles from multiple clients writing to the same S3 p
 ```json
 {
   "clientId": "adams-macbook",
+  "lockId": "4b4f9a9c-d6db-4a53-a2fc-c9d8fdaf8a40",
   "acquiredAt": "2026-02-18T06:12:01Z",
   "expiresAt": "2026-02-18T06:17:01Z"
 }
@@ -336,14 +348,15 @@ To prevent concurrent sync cycles from multiple clients writing to the same S3 p
 **Protocol:**
 
 1. **Check:** Before starting a sync cycle, the client attempts to GET `lock.json`.
-2. **If absent:** The client PUTs `lock.json` with its `clientId`, current time as `acquiredAt`, and `acquiredAt + 5 minutes` as `expiresAt`. Proceed with sync.
-3. **If present and not expired:** Another client is syncing. Exit with error code 2.
-4. **If present and expired:** The lock is stale (the holding client likely crashed). The client overwrites `lock.json` with its own lock. Log a warning naming the previous holder. Proceed with sync.
-5. **On sync completion (success or failure):** DELETE `lock.json`.
+2. **Acquire attempt:** If lock is absent or expired, client writes a new lock body with fresh random `lockId`, `acquiredAt`, and `expiresAt = acquiredAt + 5 minutes`.
+3. **Verify ownership:** Client immediately re-GETs `lock.json` and proceeds only if `clientId` and `lockId` match its own write. Otherwise another client won the race; exit with error code 2.
+4. **Held lock:** If lock is present and not expired and belongs to another client, exit with error code 2.
+5. **Lease refresh:** During sync, if remaining lease is below 60 seconds, client updates `expiresAt` to now + 5 minutes (keeping same `clientId` and `lockId`).
+6. **On sync completion (success or failure):** Client re-GETs lock and DELETEs only if `clientId` and `lockId` still match. If not, it must not delete.
 
 **Design notes:**
 
-- There is a small race window between checking and creating the lock (S3 does not support atomic check-and-set). At 2-3 personal clients with 60-second sync intervals, this window is negligible.
+- S3 does not provide atomic check-and-set for this object pattern; the re-GET ownership check and unique `lockId` turn races into safe lock-acquire failures.
 - The 5-minute expiry is deliberately generous. A sync cycle at personal scale should complete in seconds. The expiry exists only to recover from crashed clients.
 - The lock is per-prefix, not per-bucket. Multiple sync roots sharing a bucket use independent locks.
 - The S3 advisory lock is for **cross-client** coordination. The local file lock (Section 11) is for **same-machine** coordination. Both are required.
@@ -370,16 +383,17 @@ Each sync cycle runs these steps in order:
 1. **Safety gates:** Acquire local lock. Verify NTP clock skew (see Section 9). Verify S3 connectivity and auth. Acquire S3 advisory lock (see Section 10).
 2. **Local scan:** Walk the filesystem (excluding `.meta/`). Compute fingerprints.
 3. **Remote listing:** `ListObjectsV2` on the `meta/` prefix. Fetch metadata sidecars.
-4. **Reconcile:** Compare local and remote state. Classify each file into an action.
-5. **Apply:** Execute uploads, downloads, tombstones, and conflict copies.
-6. **Persist:** Update `state.json` and `status.json` (atomic writes).
-7. **Release:** Delete the S3 advisory lock.
+4. **GC epoch fence:** Read `gc.json` epoch (treat missing `gc.json` as epoch `0`). If local `state.json` exists and remote epoch is greater than local `state.json.gcEpoch`, abort sync with error code 2 and instruct user to run `s2nd reset`. If local state is missing/reset, seed `gcEpoch` from remote and continue.
+5. **Reconcile:** Compare local and remote state. Classify each file into an action.
+6. **Apply:** Execute uploads, downloads, tombstones, and conflict copies.
+7. **Persist:** Update `state.json` and `status.json` (atomic writes), including the latest observed `gcEpoch`.
+8. **Release:** Conditionally release S3 advisory lock (Section 10, step 6).
 
 ### 12.2 Change Detection
 
 Change detection uses two independent signals:
 
-**Local change:** The file's current `(size, mtime)` differs from `state.json`'s cached `(localSize, localMtime)`. If the fingerprint differs, the file is hashed. If the hash differs from `state.json`'s `localHash`, the file has changed locally.
+**Local change:** The file's current `(size, mtimeNs)` differs from `state.json`'s cached `(localSize, localMtimeNs)`. If the fingerprint differs, the file is hashed. If the hash differs from `state.json`'s `localHash`, the file has changed locally.
 
 **Remote change:** The S3 ETag of `meta/<path>.json` differs from `state.json`'s cached `remoteEtag`. If the ETag differs, the metadata sidecar is fetched and its contents examined.
 
@@ -394,10 +408,11 @@ For each file known locally or remotely, classify into one of these cases:
 New local file. Upload.
 
 1. Open the local file and stream its content, computing the SHA-256 hash incrementally during the same read pass.
-2. PUT the streamed content to `files/<canonical-path>`. The hash reflects exactly the bytes uploaded. If the file is modified on disk during the read, the uploaded content may be a torn read, but the hash will be consistent with whatever bytes were actually sent.
-3. PUT metadata sidecar to `meta/<canonical-path>.json` with the computed hash.
-4. Content is PUT first so that no client ever sees metadata pointing to nonexistent content.
-5. On the next sync cycle, if the local file was modified during upload, the mtime will differ from `state.json`, triggering a re-upload with the correct content.
+2. If file size exceeds 1 GiB, skip this file (no upload), write problem marker, and log a warning (`file_too_large`).
+3. PUT the streamed content to `files/<canonical-path>`. The hash reflects exactly the bytes uploaded. If the file is modified on disk during the read, the uploaded content may be a torn read, but the hash will be consistent with whatever bytes were actually sent.
+4. PUT metadata sidecar to `meta/<canonical-path>.json` with the computed hash.
+5. Content is PUT first so that no client ever sees metadata pointing to nonexistent content.
+6. On the next sync cycle, if the local file was modified during upload, the mtime fingerprint will differ from `state.json`, triggering a re-upload with the correct content.
 
 **B. Remote only, not tombstoned** (metadata exists remotely, no local file)
 
@@ -405,10 +420,11 @@ Two sub-cases:
 
 - **Prior local state exists for this file:** The file was previously synced and has since been deleted locally. This is a local delete. Write a tombstone (see Section 13).
 - **No prior local state:** This is either a new remote file or a state reset. Download.
-  1. Download content to a temp file in `.meta/staging/`. (This directory is inside `.meta/` and therefore excluded from local scanning.)
-  2. Verify SHA-256 matches metadata's `hash` field.
-  3. If hash matches: atomic rename to final path (using the `path` field from metadata for original case).
-  4. If hash does not match: skip this file, write a problem marker, log an error. The file will be retried on the next cycle (the content PUT and metadata PUT may have been non-atomic; see Section 12.4).
+  1. If metadata `size` exceeds 1 GiB, skip this file (no download), write problem marker, and log a warning (`file_too_large`).
+  2. Download content to a temp file in `.meta/staging/`. (This directory is inside `.meta/` and therefore excluded from local scanning.)
+  3. Verify SHA-256 matches metadata's `hash` field.
+  4. If hash matches: atomic rename to final path (using the `path` field from metadata for original case).
+  5. If hash does not match: skip this file, write a problem marker, log an error. The file will be retried on the next cycle (the content PUT and metadata PUT may have been non-atomic; see Section 12.4).
 
 **C. Remote tombstoned** (metadata has `deleted: true`)
 
@@ -455,6 +471,23 @@ Three sub-cases determined by change detection:
 
 In all crash cases, the next sync cycle self-heals. No manual intervention required.
 
+### 12.5 Per-file State Machine (Normative)
+
+This table defines per-file actions. Implementations must produce equivalent outcomes.
+
+| State | Predicate | Action | Next state |
+|---|---|---|---|
+| `LOCAL_ONLY` | local exists, no remote sidecar | Upload content, then sidecar | `IN_SYNC` |
+| `REMOTE_ONLY_NEW` | remote sidecar exists, local missing, no prior local state | Download + verify hash | `IN_SYNC` |
+| `REMOTE_ONLY_DELETED` | remote sidecar exists, local missing, prior local state | Write tombstone (local delete intent) | `TOMBSTONED` |
+| `REMOTE_TOMBSTONED_UNCHANGED` | remote `deleted=true`, local missing OR local hash == prior local hash | Delete local if present | `TOMBSTONED` |
+| `REMOTE_TOMBSTONED_CHANGED` | remote `deleted=true`, local exists, local hash != prior local hash | Create conflict copy; keep tombstone authoritative | `CONFLICT_LOCAL_PRESERVED` |
+| `BOTH_MATCH` | local hash == remote hash | No-op; refresh cache | `IN_SYNC` |
+| `LOCAL_CHANGED_ONLY` | local hash != prior hash, remote unchanged | Upload content, then sidecar | `IN_SYNC` |
+| `REMOTE_CHANGED_ONLY` | local unchanged, remote sidecar changed | Download + verify hash | `IN_SYNC` |
+| `BOTH_CHANGED` | local changed and remote changed | Conflict workflow (Section 14) | `CONFLICT_LOCAL_PRESERVED` |
+| `TOO_LARGE` | local or remote size > 1 GiB | Skip + problem marker + warning | `SKIPPED_ERROR` |
+
 ## 13. Deletes
 
 Deletes are detected by the sync engine when a file that was previously tracked in `state.json` is no longer present on the local filesystem. Users delete files with normal OS tools (`rm`, Finder, etc.).
@@ -462,8 +495,9 @@ Deletes are detected by the sync engine when a file that was previously tracked 
 ### Local Delete
 
 1. The sync engine notices a file in `state.json` is missing from the local filesystem.
-2. The content object in `files/` is deleted from S3.
-3. The metadata sidecar is updated: `deleted: true`, `deletedAt: <current ISO 8601 time>`, `lastModifiedBy: <clientId>`.
+2. The metadata sidecar is updated first: `deleted: true`, `deletedAt: <current ISO 8601 time>`, `lastModifiedBy: <clientId>`.
+3. The content object in `files/` is deleted from S3.
+4. If content deletion fails, tombstone metadata remains authoritative; the content object is treated as orphanable and may be cleaned by `s2nd doctor --fix`.
 
 ### Remote Delete (Tombstone Received)
 
@@ -484,9 +518,18 @@ This means: after a state reset, previously-deleted files will reappear locally.
 
 Tombstones expire after `tombstoneRetentionDays` (default: 90 days, configurable in `config.json`). The `s2nd gc` command prunes expired tombstones by deleting their metadata sidecars from S3.
 
+To make expiry explicit and deterministic for dormant clients, `s2nd gc` also maintains a remote GC epoch fence:
+
+- `gc.json` contains `{ "epoch": <non-negative integer> }`.
+- If `gc.json` does not exist, its effective epoch is `0`.
+- If `s2nd gc` prunes one or more tombstones in a run, it increments `epoch` by 1.
+- If no tombstones are pruned, `epoch` is unchanged.
+- Each successful `s2nd sync` stores the observed epoch in `state.json.gcEpoch`.
+- At sync start, if remote epoch > local `gcEpoch` (and local state exists), `s2nd sync` fails with error code 2 and instructs the user to run `s2nd reset`.
+
 **Expiry rationale:** At personal-use scale, 90 days is long enough for any active client to learn about a delete. A client that has been offline for longer than the retention period must run `s2nd reset` before syncing. After reset, it performs a full rescan: files that exist only remotely are downloaded, and the user can re-delete any that were supposed to be gone.
 
-**Impact of expiry on dormant clients:** If a tombstone is garbage-collected while a client is offline, that client's `state.json` still records the file. On next sync, the client sees "file in state.json, not present locally, no remote metadata" — which looks like a local-only file. The client re-uploads the file. This is the expected (and safe) behavior: the file reappears, and the user deletes it again. This is preferable to unbounded tombstone accumulation.
+**Impact of expiry on dormant clients:** If a tombstone is garbage-collected while a client is offline, the GC epoch increases. On next sync, that client fails fast and must run `s2nd reset` before any reconciliation. This prevents ambiguous interpretation of missing sidecars.
 
 The `s2nd gc` command is manual. It is never run automatically. The user or a cron job invokes it.
 
@@ -519,14 +562,14 @@ If a conflict copy filename already exists (e.g., two conflicts on the same day)
 | Command | Description |
 |---|---|
 | `s2nd init` | Initialize a sync root. Creates `~/s2nd/.meta/` and `config.json`. Prompts for bucket, endpoint, and credentials (stored in OS keychain). Verifies S3 connectivity. Warns if NTP skew exceeds 5 minutes. |
-| `s2nd sync` | Run one sync cycle. Exits with error if NTP check fails (skew > 5 min or NTP unreachable). |
+| `s2nd sync` | Run one sync cycle. Exits with error if NTP check fails (skew > 5 min or NTP unreachable) or if remote `gcEpoch` is newer than local state (requires `s2nd reset`). |
 | `s2nd daemon` | Run continuous sync loop at the configured interval. Refuses to start if NTP check fails. |
 | `s2nd status` | Print human-readable summary from `status.json`. |
 | `s2nd logs` | Print recent log entries in human-readable format. |
 | `s2nd doctor` | Run diagnostics: check S3 connectivity, NTP clock skew, orphaned temp files in `.meta/staging/`, problem markers, orphaned content objects (content exists but no sidecar), sidecar-content hash mismatches, excluded files with prior remote metadata. Report-only by default. |
 | `s2nd doctor --fix` | Run diagnostics and automatically repair what can be safely fixed: delete orphaned temp files, delete orphaned content objects. Problems that cannot be reliably auto-fixed (corrupted sidecars, hash mismatches, excluded-file orphans) are reported for manual resolution. |
-| `s2nd gc` | Prune expired tombstones (metadata sidecars with `deleted: true` and `deletedAt` older than `tombstoneRetentionDays`). |
-| `s2nd reset` | Delete `state.json` and force a full rescan on next sync. Does not delete user files. |
+| `s2nd gc` | Prune expired tombstones (metadata sidecars with `deleted: true` and `deletedAt` older than `tombstoneRetentionDays`). If any tombstones are pruned, increment remote `gcEpoch` in `gc.json`. |
+| `s2nd reset` | Delete `state.json` and force a full rescan on next sync. Does not delete user files. The next sync seeds `gcEpoch` from remote. |
 
 ### Exit Codes
 
@@ -534,7 +577,7 @@ If a conflict copy filename already exists (e.g., two conflicts on the same day)
 |---|---|
 | 0 | Clean sync (no warnings, no errors). |
 | 1 | Completed with warnings (conflicts created, files skipped). |
-| 2 | Hard failure (lock held, auth failure, NTP check failed, unrecoverable error). |
+| 2 | Hard failure (lock held, auth failure, NTP check failed, `gcEpoch` fence triggered, unrecoverable error). |
 
 ## 16. Safety Rules
 
@@ -556,11 +599,11 @@ If a conflict copy filename already exists (e.g., two conflicts on the same day)
 | Logs deleted or corrupted | Delete and recreate. No impact on sync correctness. |
 | Remote metadata sidecar corrupted (invalid JSON) | Skip that file. Write problem marker. Other files continue syncing. |
 | Remote metadata sidecar missing (but content exists) | Content is orphaned. `s2nd doctor` detects this. `s2nd doctor --fix` deletes the orphaned content object. |
-| Local file modified during sync | The uploaded content reflects a single read pass (stream-and-hash). The hash matches the uploaded bytes. On the next cycle, the mtime change is detected and the file is re-uploaded with current content. |
+| Local file modified during sync | The uploaded content reflects a single read pass (stream-and-hash). The hash matches the uploaded bytes. On the next cycle, mtime fingerprint change (`mtimeNs`) is detected and the file is re-uploaded with current content. |
 | Network failure mid-cycle | Partial progress is lost. `state.json` is only updated for files that completed successfully. S3 advisory lock expires after 5 minutes. Next cycle retries everything that didn't finish. |
 | S3 advisory lock stuck (client crashed) | Lock expires after 5 minutes. Next client to sync detects the stale lock, overwrites it, and proceeds normally. |
 | Previously-synced file now excluded | The engine ignores the file. `s2nd doctor` reports it as an orphaned excluded file. The user can remove it manually or un-exclude it. |
-| Client offline longer than tombstone retention | Must run `s2nd reset` before syncing. Files deleted during the offline period may reappear and must be re-deleted manually. |
+| Client offline longer than tombstone retention | `s2nd gc` may have advanced `gcEpoch`. Sync fails fast and requires `s2nd reset` before syncing. |
 
 ## 18. Scenarios
 
@@ -631,8 +674,8 @@ Client A and Client B have been syncing. Client C has been offline for 100 days.
 
 1. Client A deletes `old-notes.txt`. Tombstone written with `deletedAt`. Content deleted from `files/`.
 2. Client B syncs within 90 days. Sees tombstone. Deletes local copy.
-3. User runs `s2nd gc` on Client A. Tombstone is 100 days old, exceeds `tombstoneRetentionDays` (90). Sidecar is deleted.
-4. Client C comes online, runs `s2nd sync`. Fails because `state.json` references a file with no remote metadata. Client C must run `s2nd reset` first.
+3. User runs `s2nd gc` on Client A. Tombstone is 100 days old, exceeds `tombstoneRetentionDays` (90). Sidecar is deleted and `gcEpoch` is incremented.
+4. Client C comes online, runs `s2nd sync`. Fails because remote `gcEpoch` is newer than local `state.json.gcEpoch`. Client C must run `s2nd reset` first.
 5. After reset, Client C does a full rescan. `old-notes.txt` has no remote metadata and no local file. Nothing happens. (If Client C still had a local copy, it would be re-uploaded as a new file.)
 
 ## 19. Future Enhancements (Non-breaking)
@@ -665,3 +708,49 @@ Safety Second is:
 - **S3-native:** All shared state lives in S3. No proprietary protocols.
 
 It is not magic. It is safe enough.
+
+## 21. Implementation Checklist (v0.1)
+
+This section is a build-time checklist mapping normative rules to concrete implementation points. Use it as the acceptance gate before shipping v0.1.
+
+| Normative requirement | Spec source | Implement in | Verify with |
+|---|---|---|---|
+| Acquire local single-instance lock before any sync work | Section 11, Section 12.1 step 1 | `syncCycle()` preflight: `acquireLocalLock(root/.meta/lock)` | Start two `s2nd sync` processes on one root; second exits code 2 |
+| Enforce NTP gate before sync and daemon start | Section 9 | `runClockCheck(config.ntpServer, timeout=5s)` in `sync` and daemon startup | Mock skew > 5 min and NTP timeout; both fail code 2 |
+| Acquire S3 advisory lock with ownership verification | Section 10 | `acquireRemoteLock(prefix/lock.json, clientId, lockId)` with write + re-GET check | Simulated concurrent lock acquisition; only one proceeds |
+| Refresh advisory lock lease during long cycles | Section 10 step 5 | Background ticker or periodic check in apply loop (`expiresAt` extension) | Forced long sync > 5 min keeps lock valid |
+| Release advisory lock only if still owned | Section 10 step 6 | `releaseRemoteLockIfOwned(clientId, lockId)` | Simulate stale takeover; original client does not delete new owner's lock |
+| Read GC epoch fence and fail fast on newer remote epoch | Section 12.1 step 4, Section 13 | `checkGcEpoch(prefix/gc.json, state.gcEpoch)` | Remote epoch incremented; sync fails code 2 with reset message |
+| Seed `gcEpoch` when local state missing/reset | Section 5.2, Section 12.1 step 4 | State bootstrap path in `loadOrInitState()` | `s2nd reset` then sync on nonzero remote epoch succeeds and stores epoch |
+| Walk local files excluding `.meta/` unconditionally | Section 5, Section 12.1 step 2 | `scanLocalTree()` with hardcoded `.meta` exclusion | Place files in `.meta/`; ensure never considered for actions |
+| Detect canonical path collisions and skip colliding entries | Section 7 | `canonicalizePath()` + collision map before reconcile | Create `README.md` + `readme.md`; both skipped with markers |
+| Reject unsupported file types (symlink, pipe, socket, etc.) | Section 7 | File-type filter in scanner (`regular file` only) | Symlink present; skipped + warning + problem marker |
+| Enforce max file size (1 GiB) as per-file skip | Section 4, Section 12.3, Section 12.5 | Size guard in upload/download planners | 1 GiB+ local/remote files skipped with `file_too_large` marker |
+| Perform remote metadata listing from `meta/` prefix each cycle | Section 12.1 step 3 | `listRemoteSidecars(prefix/meta/)` + sidecar fetch path | Remote-only files discovered and reconciled |
+| Use `(localSize, localMtimeNs)` fingerprint before hashing | Section 5.2, Section 12.2 | `detectLocalChange(file, stateEntry)` | Stable files avoid rehash; modified mtimeNs triggers hash |
+| Detect remote changes via sidecar ETag delta | Section 5.2, Section 12.2 | Compare stored `remoteEtag` vs listed ETag | Remote sidecar update triggers fetch/reconcile |
+| Upload order: content first, sidecar second | Section 12.3 Case A | `applyUpload()` writes `files/` then `meta/` | Crash after content PUT causes retry behavior in next cycle |
+| Download with temp file + hash verify + atomic rename | Section 12.3 Case B | `applyDownload()` via `.meta/staging/` and atomic move | Inject hash mismatch; file skipped, marker written |
+| Local delete order: tombstone first, content delete second | Section 13 Local Delete | `applyLocalDelete()` writes sidecar then deletes content | Fail content delete; tombstone persists and sync remains correct |
+| Apply tombstones without data loss, conflict on local edits | Section 12.3 Case C, Section 13 | `applyRemoteTombstone()` | Edited local file + remote tombstone creates conflict copy |
+| Resolve content divergence via local/remote changed matrix | Section 12.3 Case E, Section 12.5 | `reconcileEntry()` decision table implementation | Unit tests for all matrix combinations |
+| Never overwrite conflicts; create deterministic conflict copy | Section 14 | `createConflictCopy(path, clientId, date, suffix)` | Repeated conflicts create `(... 2)` suffix and preserve both versions |
+| Write problem markers for every skipped/error file | Section 5.5, Section 16 rule 6 | `recordProblem(path, reason)` in all per-file failure paths | Fault injection confirms marker + log per skipped file |
+| Atomically write `state.json` and `status.json` | Section 5.2, Section 5.3, Section 16 rule 8 | `atomicWriteJson(temp+fsync+rename)` | Crash during write never leaves partial JSON |
+| Rotate logs daily (UTC), retain 7 days | Section 5.4 | `rotateLogsIfNeeded()` at cycle start | Simulate date change and retention cleanup |
+| Keep per-file errors non-fatal; keep environment failures fatal | Section 3 principles 5 and 6 | Error classifier in sync loop | One bad file still syncs others; auth/NTP/lock aborts cycle |
+| Implement `doctor` checks and safe `--fix` scope | Section 15 | `doctorRun(reportOnly|fix)` | `--fix` removes temp/orphan content only; others report-only |
+| Implement `gc` pruning + epoch increment only when pruning occurs | Section 13, Section 15 | `gcRun()` updates `gc.json` conditionally | No-prune run leaves epoch unchanged; prune run increments |
+| Honor CLI exit-code contract | Section 15 Exit Codes | Top-level command error mapping | Integration tests for clean(0), warnings(1), hard-fail(2) |
+
+**Recommended project layout (non-normative):**
+
+- `internal/sync/preflight.*`: local lock, NTP, S3 auth, remote lock, gcEpoch gate.
+- `internal/sync/scan.*`: filesystem walk, canonicalization, collision detection, unsupported-type filtering.
+- `internal/sync/reconcile.*`: decision matrix (`LOCAL_ONLY`, `BOTH_CHANGED`, etc.).
+- `internal/sync/apply.*`: upload/download/tombstone/conflict operations.
+- `internal/state/store.*`: state/status models and atomic persistence.
+- `internal/remote/s3.*`: list/get/put/delete wrappers for `files/`, `meta/`, `lock.json`, `gc.json`.
+- `internal/doctor/*` and `internal/gc/*`: maintenance commands.
+
+Ship gate: do not mark v0.1 complete until every checklist row has at least one automated test (unit or integration) and one manual smoke test.
